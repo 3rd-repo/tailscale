@@ -1,0 +1,59 @@
+name: Publish Custom Release Assets
+
+description: >
+  Generates sha256sums.txt for artifacts in dist/ and creates or updates the
+  GitHub Release.
+
+inputs:
+  release_tag:
+    description: 'Release tag name (e.g. v1.106.3-custom)'
+    required: true
+  upstream_tag:
+    description: 'Base upstream release tag (e.g. v1.106.3)'
+    required: true
+  build_sha:
+    description: 'Target commit SHA for the release tag'
+    required: true
+  github_token:
+    description: 'Token with contents:write permission'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Generate Checksums & Publish Release
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ inputs.release_tag }}
+        UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        BUILD_SHA: ${{ inputs.build_sha }}
+      run: |
+        set -e
+
+        echo "Downloaded build artifacts:"
+        ls -lh dist/
+
+        echo "Generating checksums..."
+        (cd dist && rm -f sha256sums.txt && sha256sum * > sha256sums.txt)
+        cat dist/sha256sums.txt
+
+        NOTES="Tailscale custom release ${TAG} (upstream ${UPSTREAM_TAG} + custom features, commit ${BUILD_SHA:0:9})."
+
+        if gh release view "${TAG}" >/dev/null 2>&1; then
+          echo "Release ${TAG} already exists in ${GH_REPO}. Uploading assets with --clobber..."
+          gh release upload "${TAG}" dist/* --clobber
+          gh release edit "${TAG}" --notes "${NOTES}" || true
+        else
+          echo "Creating new release ${TAG} in ${GH_REPO} targeting ${BUILD_SHA}..."
+          gh release create "${TAG}" dist/* \
+            --target "${BUILD_SHA}" \
+            --title "${TAG}" \
+            --notes "${NOTES}" \
+            --draft=false \
+            --prerelease=false || {
+              echo "Creation failed, falling back to upload with --clobber..."
+              gh release upload "${TAG}" dist/* --clobber
+            }
+        fi
