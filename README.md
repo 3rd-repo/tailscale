@@ -4,6 +4,8 @@ https://tailscale.com
 
 Private WireGuard® networks made easy
 
+> **Custom Fork**: 本仓库为自定义增强分支（`feature/custom`），定制特性说明、GitHub Actions 自动化与 `WORKFLOW_PAT` 配置请参见 [CUSTOMIZATION.md](CUSTOMIZATION.md)。
+
 ## Overview
 
 This repository contains the majority of Tailscale's open source code.
@@ -22,78 +24,6 @@ Other [Tailscale repos](https://github.com/orgs/tailscale/repositories) of note:
 
 For background on which parts of Tailscale are open source and why,
 see [https://tailscale.com/opensource/](https://tailscale.com/opensource/).
-
-## Custom Features
-
-This fork includes custom enhancements built on top of upstream Tailscale:
-
-### Force DERP Relay (`force-derp`)
-
-Dynamically configure whether the current node is forced to relay all peer traffic exclusively via DERP (disabling direct peer-to-peer UDP connections and NAT hole punching):
-
-```bash
-# Force DERP relay mode (disable direct UDP and route all peer traffic through DERP)
-tailscale debug force-derp true
-
-# Restore default behavior (allow NAT hole punching and direct P2P connections)
-tailscale debug force-derp false
-
-# Query whether force-derp mode is currently enabled
-tailscale debug force-derp
-```
-
-**How it works**:
-- When enabled, immediately clears existing direct peer path caches (`bestAddr`).
-- Suppresses advertising UDP endpoints to the coordination server (Control Plane), preventing peers from attempting direct connections.
-- Overrides the WireGuard routing layer to strictly return the DERP relay address for outbound packets.
-- Drops inbound direct UDP traffic and suppresses outgoing/incoming disco hole punching probes.
-
-### Automatic `-no-logs-no-support` by Default
-
-In standard Tailscale builds, `tailscaled` uploads operational and diagnostic logs to Tailscale servers unless explicitly started with `--no-logs-no-support`.
-
-In this custom fork:
-- The `-no-logs-no-support` flag is **automatically enabled by default**.
-- Running `tailscaled` without additional flags immediately disables log uploads and telemetry to external servers without requiring manual configuration.
-- If log uploading is ever desired, it can still be explicitly opted back into via `--no-logs-no-support=false`.
-
-### Explicit Subcommands in `tailscaled` Help
-
-In standard Tailscale builds, `tailscaled` does not document its hidden subcommands in `tailscaled --help`.
-
-In this custom fork:
-- `tailscaled --help` (and `tailscaled help`) explicitly documents available subcommands:
-  - `install-system-daemon [flags]`: Installs and starts `tailscaled` as a native system service on Linux (`systemd`), Windows (Service Control Manager), or macOS (`launchd`), with support for forwarding custom startup flags (e.g. `-statedir=/data/tailscale`, `--port=41641`).
-  - `uninstall-system-daemon`: Safely uninstalls and stops the system service across Linux, Windows, and macOS.
-  - `debug`: Built-in network diagnostics and debugging tools (`--ifconfig`, `--monitor`, `--derp`, `--get-url`).
-- Running `tailscaled debug` without arguments cleanly prints usage information for its diagnostic flags.
-
-### Automated Release Workflow
-
-This fork keeps its custom commits on `feature/custom`, which is **based on an upstream release tag** (the current base is recorded in the `custom-base` git tag). A release is therefore exactly `<tag> + custom features`, built directly from the branch with no cherry-picking.
-
-**Moving to a new upstream release**
-
-1. Go to **Actions -> Rebase feature branch onto upstream tag -> Run workflow** and enter the upstream release tag (e.g. `v1.104.7`).
-2. The workflow rebases `feature/custom` from the current base onto that tag:
-   - **Clean rebase**: a build check runs, then `feature/custom` and the `custom-base` tag are updated automatically.
-   - **Conflicts**: the run fails and its **Summary** lists the conflicting files, the per-file conflict-hunk counts, and the stopped commit. Resolve locally:
-     ```bash
-     git fetch origin --tags
-     git checkout feature/custom
-     git rebase --onto v1.104.7 custom-base
-     # fix conflicts, then
-     git push --force-with-lease origin feature/custom
-     git tag -f custom-base v1.104.7 && git push --force origin refs/tags/custom-base
-     ```
-
-**Building a release**
-
-1. Go to **Actions -> Release Custom Tailscale -> Run workflow** and enter the **upstream release tag** the branch is based on (e.g. `v1.104.7`).
-2. The workflow verifies `feature/custom` is based on that tag, then cross-compiles `tailscale` and `tailscaled` for Linux (`amd64`, `arm64`), macOS (`arm64`), and Windows (`amd64`) in parallel, plus `derper` for Linux (`amd64`); generates `sha256sums.txt`; and publishes the release as `<tag>-custom` (e.g. `v1.104.7-custom`).
-3. Download the packages from the repository's **Releases** page.
-
-> GitHub Actions workflows live on `main` only; `feature/custom` contains code and docs changes only.
 
 ## Using
 
