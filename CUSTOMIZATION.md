@@ -83,34 +83,30 @@ GitHub 出于安全限制，**禁止默认的 `GITHUB_TOKEN` 推送任何修改 
    * **Name**：`WORKFLOW_PAT`（必须与此处完全一致）
    * **Secret**：粘贴刚才生成的 Token
 
-> 注：如果仅使用 `Release Custom Tailscale`（不运行自动 rebase），默认 `GITHUB_TOKEN` 即可工作；但要运行 `Rebase feature branch onto upstream tag` 自动强推分支，必须配置 `WORKFLOW_PAT`。
+> 注：如果仅使用 `Release Custom Tailscale`（不运行自动 rebase），默认 `GITHUB_TOKEN` 即可工作；但要运行 `Upgrade Upstream Tag & Release` 自动强推分支，必须配置 `WORKFLOW_PAT`。
 
 ---
 
 ## 四、GitHub Actions 自动化工作流
 
-### 1. 升级上游版本并自动测试/发版：`rebase-feature.yml`
+### 1. 升级上游版本、验证并发版：`upgrade-upstream.yml`
 
-* **入口**：**Actions → Rebase feature branch onto upstream tag → Run workflow**
+* **入口**：**Actions → Upgrade Upstream Tag & Release → Run workflow**
 * **输入参数**：
   * `tag`（可选）：目标上游 release tag（例如 `v1.106.3`）。**留空**时自动通过 GitHub API 获取 `tailscale/tailscale` 最新的正式 Release tag（避开 `-pre` 预发布版本）。
-  * `auto_release`（默认 `true`）：rebase、构建和单测全部通过并推送后，自动串联调用 `release-custom.yml` 编译并发布 `<tag>-custom`。
-* **执行顺序（先测后推）**：
-  1. 读取当前根目录 `VERSION.txt` 拼出旧基线 `v$(cat VERSION.txt)`，并从上游强制拉取旧/新两个 tag。
-  2. 执行 `git rebase --onto <新tag> <旧tag>`（启用 `diff3` 冲突标记）。
-  3. **若出现冲突**：**不会推送**。会在本次运行的 **Summary** 中输出 Markdown 冲突表格（冲突文件、冲突块数、可折叠 `diff3` diff 详情、本地解决命令），同时上传 `rebase-conflicts` artifact 并标红失败。
-  4. **若 rebase 无冲突**：在本地 runner 上先执行 `go build` 与自定义包 `go test`。若因上游接口变化导致编译/测试失败，同样**跳过推送**并在 Summary 给出排查提示。
-  5. 编译与单测全部通过后，使用 `WORKFLOW_PAT` 强推 `feature/custom`；若勾选了 `auto_release`，继续执行构建与发版。
+  * `auto_release`（默认 `true`）：全部测试和全平台构建通过并推送后，发布对应的 GitHub Release `<tag>-custom`。
+* **严格执行顺序（`rebase → test → 全平台 build → push → upload releases`）**：
+  1. **Rebase**：读取当前根目录 `VERSION.txt` 拼出旧基线 `v$(cat VERSION.txt)`，从上游强制拉取旧/新两个 tag 并执行 `git rebase --onto <新tag> <旧tag>`（启用 `diff3` 冲突标记）。
+     * **若出现冲突**：**不会推送**。在 **Summary** 中输出 Markdown 冲突表格（冲突文件、冲突块数、可折叠 `diff3` diff 详情、本地解决命令），上传 `rebase-conflicts` artifact 并标红失败。
+  2. **Test + 全平台 Build**（复用 `build-and-test.yml`，此时仍未推送 `origin`）：将 rebase 后的提交临时打包为 `rebased-bundle` artifact，在独立 runner 上先运行核心包 `go test`，通过后并行完成 4 平台（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`windows/amd64`）与 `derper`（`linux/amd64`）编译。任一单测或任一平台编译失败，都会中止在推送之前，**绝不污染 `origin/feature/custom`**。
+  3. **Push `feature/custom`**：只有上述全部测试与全平台构建均通过后，才用 `WORKFLOW_PAT` 配合 `--force-with-lease` 强推 `feature/custom` 到 `origin`。
+  4. **Upload Releases**：若勾选了 `auto_release`，基于刚刚推送的 commit 创建或更新 Release `<tag>-custom` 并上传所有压缩包与 `sha256sums.txt`。
 
 ### 2. 单独测试与发版：`release-custom.yml`
 
-* **入口**：**Actions → Release Custom Tailscale → Run workflow**（无必填参数，也可被 `rebase-feature.yml` 自动调用）
+* **入口**：**Actions → Release Custom Tailscale → Run workflow**（无必填参数）
 * **适用场景**：在本地解决了 rebase 冲突并推送后，或者在当前基线上新增了定制提交需要重新发版时。
-* **执行步骤**：
-  1. 直接读取 `feature/custom` 的 `VERSION.txt`，确定发布 tag 为 `v<version>-custom`（例如 `v1.104.7-custom`）。
-  2. 运行核心自定义包单元测试（`wgengine/magicsock`、`cmd/tailscaled`、`cmd/tailscale/cli`、`ipn/localapi`）。
-  3. 并行编译打包 `tailscale` / `tailscaled`（`linux/amd64`、`linux/arm64`、`darwin/arm64`、`windows/amd64`）以及 `derper`（`linux/amd64`）。
-  4. 生成 `sha256sums.txt` 并发布或更新到 GitHub **Releases**。
+* **执行步骤**：复用 `build-and-test.yml` 读取 `feature/custom` 的 `VERSION.txt`，运行单测、并行编译 4 平台 + `derper`、生成 `sha256sums.txt` 并发布或更新 `<tag>-custom`。
 
 ---
 

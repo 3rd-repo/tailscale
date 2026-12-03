@@ -1,0 +1,43 @@
+name: Restore Rebased Bundle onto Upstream Tag
+
+description: >
+  Downloads a rebased git bundle artifact, fetches the target upstream release
+  tag, and switches to the restored rebased commit. Must run after
+  actions/checkout.
+
+inputs:
+  upstream_tag:
+    description: 'Upstream release tag (e.g. v1.106.3)'
+    required: true
+  bundle_artifact:
+    description: 'Artifact name containing rebased.bundle'
+    required: true
+  fetch_depth:
+    description: 'Fetch depth (0 for full history when pushing, 1 for read-only test/build)'
+    required: false
+    default: '1'
+
+runs:
+  using: composite
+  steps:
+    - name: Download rebased bundle artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.bundle_artifact }}
+        path: /tmp/rebased-bundle
+
+    - name: Restore rebased commit on top of upstream tag
+      shell: bash
+      env:
+        UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        FETCH_DEPTH: ${{ inputs.fetch_depth }}
+      run: |
+        set -e
+        git remote add upstream https://github.com/tailscale/tailscale.git 2>/dev/null || git remote set-url upstream https://github.com/tailscale/tailscale.git
+        if [ "${FETCH_DEPTH}" = "0" ]; then
+          git fetch --force upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+        else
+          git fetch --depth=1 --force upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+        fi
+        git fetch /tmp/rebased-bundle/rebased.bundle refs/heads/rebased:refs/heads/rebased
+        git switch rebased
