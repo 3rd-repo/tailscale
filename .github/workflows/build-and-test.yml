@@ -1,0 +1,255 @@
+name: Build and Test Custom Tailscale
+
+# Shared reusable workflow: resolves version from VERSION.txt, runs unit tests
+# for customized packages, and builds all release archives (tailscale/tailscaled
+# across 4 targets + derper on linux/amd64) without pushing or publishing.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref to check out'
+        required: false
+        type: string
+        default: 'feature/custom'
+      upstream_tag:
+        description: 'Upstream release tag when verifying an unpushed rebased bundle'
+        required: false
+        type: string
+        default: ''
+      bundle_artifact:
+        description: 'Artifact name containing rebased.bundle (empty to build ref directly)'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      upstream_tag:
+        description: 'Base upstream release tag (e.g. v1.104.7)'
+        value: ${{ jobs.resolve-version.outputs.upstream_tag }}
+      release_tag:
+        description: 'Custom release tag (e.g. v1.104.7-custom)'
+        value: ${{ jobs.resolve-version.outputs.release_tag }}
+      build_sha:
+        description: 'Exact commit SHA built and tested'
+        value: ${{ jobs.resolve-version.outputs.build_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-version:
+    name: Resolve version from VERSION.txt
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.ver.outputs.upstream_tag }}
+      release_tag: ${{ steps.ver.outputs.release_tag }}
+      build_sha: ${{ steps.ver.outputs.build_sha }}
+    steps:
+      - name: Check out base repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Restore rebased bundle
+        if: inputs.bundle_artifact != ''
+        uses: ./.github/actions/restore-bundle
+        with:
+          upstream_tag: ${{ inputs.upstream_tag }}
+          bundle_artifact: ${{ inputs.bundle_artifact }}
+          fetch_depth: '1'
+
+      - name: Read VERSION.txt
+        id: ver
+        run: |
+          set -e
+          RAW_VER="$(tr -d '[:space:]' < VERSION.txt)"
+          if [ -z "${RAW_VER}" ]; then
+            echo "::error::VERSION.txt is empty."
+            exit 1
+          fi
+          UPSTREAM_TAG="v${RAW_VER#v}"
+          RELEASE_TAG="${UPSTREAM_TAG}-custom"
+          BUILD_SHA="$(git rev-parse HEAD)"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_sha=${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release ${RELEASE_TAG} (upstream ${UPSTREAM_TAG}) @ ${BUILD_SHA}"
+
+  test:
+    name: Run Custom Unit Tests
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out base repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Restore rebased bundle
+        if: inputs.bundle_artifact != ''
+        uses: ./.github/actions/restore-bundle
+        with:
+          upstream_tag: ${{ inputs.upstream_tag }}
+          bundle_artifact: ${{ inputs.bundle_artifact }}
+          fetch_depth: '1'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Run unit tests for custom packages
+        run: |
+          go test ./wgengine/magicsock/... ./cmd/tailscaled/... ./cmd/tailscale/cli/... ./ipn/localapi/...
+
+  build:
+    name: Build (${{ matrix.os }}/${{ matrix.arch }})
+    needs: [resolve-version, test]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            binary_ext: ""
+            archive_type: tar.gz
+          - os: linux
+            arch: arm64
+            binary_ext: ""
+            archive_type: tar.gz
+          - os: darwin
+            arch: arm64
+            binary_ext: ""
+            archive_type: tar.gz
+          - os: windows
+            arch: amd64
+            binary_ext: .exe
+            archive_type: zip
+
+    steps:
+      - name: Check out base repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Restore rebased bundle
+        if: inputs.bundle_artifact != ''
+        uses: ./.github/actions/restore-bundle
+        with:
+          upstream_tag: ${{ inputs.upstream_tag }}
+          bundle_artifact: ${{ inputs.bundle_artifact }}
+          fetch_depth: '1'
+
+      - name: Show build source
+        run: |
+          echo "Building $(git rev-parse HEAD)"
+          git log -1 --format='%H %s'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Build and package binary
+        run: |
+          set -e
+          TAG="${{ needs.resolve-version.outputs.release_tag }}"
+          GOOS="${{ matrix.os }}"
+          GOARCH="${{ matrix.arch }}"
+          EXT="${{ matrix.binary_ext }}"
+          ARCHIVE="${{ matrix.archive_type }}"
+
+          mkdir -p dist
+          BUILD_DIR="build/${GOOS}_${GOARCH}"
+          mkdir -p "${BUILD_DIR}"
+
+          LDFLAGS="-s -w -X tailscale.com/version.longStamp=${TAG} -X tailscale.com/version.shortStamp=${TAG}"
+
+          echo "Downloading Go modules..."
+          go mod download
+
+          echo "Compiling ${GOOS}/${GOARCH}..."
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/tailscale${EXT}" ./cmd/tailscale
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/tailscaled${EXT}" ./cmd/tailscaled
+
+          ARCHIVE_NAME="tailscale_${TAG}_${GOOS}_${GOARCH}.${ARCHIVE}"
+          if [ "${ARCHIVE}" = "zip" ]; then
+            (cd "${BUILD_DIR}" && zip -r "../../dist/${ARCHIVE_NAME}" "tailscale${EXT}" "tailscaled${EXT}")
+          else
+            tar -czvf "dist/${ARCHIVE_NAME}" -C "${BUILD_DIR}" "tailscale${EXT}" "tailscaled${EXT}"
+          fi
+
+          echo "Package created: dist/${ARCHIVE_NAME}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailscale-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+          retention-days: 1
+
+  build-derper:
+    name: Build DERP Server (linux/amd64)
+    needs: [resolve-version, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out base repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Restore rebased bundle
+        if: inputs.bundle_artifact != ''
+        uses: ./.github/actions/restore-bundle
+        with:
+          upstream_tag: ${{ inputs.upstream_tag }}
+          bundle_artifact: ${{ inputs.bundle_artifact }}
+          fetch_depth: '1'
+
+      - name: Show build source
+        run: |
+          echo "Building $(git rev-parse HEAD)"
+          git log -1 --format='%H %s'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Build and package derper
+        run: |
+          set -e
+          TAG="${{ needs.resolve-version.outputs.release_tag }}"
+          GOOS="linux"
+          GOARCH="amd64"
+
+          mkdir -p dist
+          BUILD_DIR="build/${GOOS}_${GOARCH}"
+          mkdir -p "${BUILD_DIR}"
+
+          LDFLAGS="-s -w -X tailscale.com/version.longStamp=${TAG} -X tailscale.com/version.shortStamp=${TAG}"
+
+          echo "Downloading Go modules..."
+          go mod download
+
+          echo "Compiling derper (${GOOS}/${GOARCH})..."
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/derper" ./cmd/derper
+
+          DERP_ARCHIVE="derper_${TAG}_${GOOS}_${GOARCH}.tar.gz"
+          tar -czvf "dist/${DERP_ARCHIVE}" -C "${BUILD_DIR}" "derper"
+          echo "Package created: dist/${DERP_ARCHIVE}"
+
+      - name: Upload derper artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailscale-derper-linux-amd64
+          path: dist/*
+          retention-days: 1
