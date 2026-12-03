@@ -1,0 +1,287 @@
+name: Rebase feature branch onto upstream tag
+
+# Rebases feature/custom from its current base (read from VERSION.txt) onto an
+# upstream release tag (manual input or auto-fetched from upstream latest
+# release), verifies compilation and unit tests, force-pushes feature/custom
+# using secrets.WORKFLOW_PAT, and optionally triggers release-custom.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream release tag (e.g. v1.106.3; leave empty for latest stable release)'
+        required: false
+        type: string
+        default: ''
+      auto_release:
+        description: 'Run test/build/release workflow after a successful push'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rebase-feature
+  cancel-in-progress: true
+
+env:
+  FEATURE_BRANCH: feature/custom
+  UPSTREAM_REPO: tailscale/tailscale
+
+jobs:
+  rebase:
+    name: Rebase feature/custom onto upstream tag
+    runs-on: ubuntu-latest
+    outputs:
+      ready_for_release: ${{ steps.result.outputs.ready_for_release }}
+      head_sha: ${{ steps.result.outputs.head_sha }}
+      target_tag: ${{ steps.resolve.outputs.new_tag }}
+    steps:
+      - name: Verify WORKFLOW_PAT secret is configured
+        env:
+          HAS_PAT: ${{ secrets.WORKFLOW_PAT != '' }}
+        run: |
+          if [ "${HAS_PAT}" != "true" ]; then
+            {
+              echo "## ❌ 缺少 \`WORKFLOW_PAT\` Secret"
+              echo ""
+              echo "由于本 workflow 位于 \`${FEATURE_BRANCH}\` 分支中，rebase 后推送需要覆盖更新 \`.github/workflows/\` 提交，GitHub 默认 \`GITHUB_TOKEN\` 无权推送 workflow 文件。"
+              echo ""
+              echo "请按 \`CUSTOMIZATION.md\` 说明创建包含 \`Contents (Read & write)\` 和 \`Workflows (Read & write)\` 权限的 PAT，并保存为仓库 Secret \`WORKFLOW_PAT\`。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Repository secret WORKFLOW_PAT is not configured."
+            exit 1
+          fi
+
+      - name: Check out feature branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/custom
+          fetch-depth: 0
+          token: ${{ secrets.WORKFLOW_PAT }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Resolve old and target upstream tags
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          RAW_OLD="$(tr -d '[:space:]' < VERSION.txt)"
+          if [ -z "${RAW_OLD}" ]; then
+            echo "::error::VERSION.txt is empty; cannot determine current base tag."
+            exit 1
+          fi
+          OLD_TAG="v${RAW_OLD#v}"
+
+          INPUT_TAG="$(printf '%s' "${INPUT_TAG}" | tr -d '[:space:]')"
+          if [ -n "${INPUT_TAG}" ]; then
+            NEW_TAG="${INPUT_TAG}"
+          else
+            echo "No tag provided; fetching latest stable release from ${UPSTREAM_REPO}..."
+            NEW_TAG="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" | jq -r '.tag_name')"
+            if [ -z "${NEW_TAG}" ] || [ "${NEW_TAG}" = "null" ]; then
+              echo "::error::Failed to resolve latest upstream release tag."
+              exit 1
+            fi
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --force upstream "refs/tags/${OLD_TAG}:refs/tags/${OLD_TAG}"
+          git fetch --force upstream "refs/tags/${NEW_TAG}:refs/tags/${NEW_TAG}"
+
+          OLD_SHA="$(git rev-parse "refs/tags/${OLD_TAG}^{commit}")"
+          NEW_SHA="$(git rev-parse "refs/tags/${NEW_TAG}^{commit}")"
+
+          echo "old_tag=${OLD_TAG}" >> "$GITHUB_OUTPUT"
+          echo "new_tag=${NEW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "old_sha=${OLD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "new_sha=${NEW_SHA}" >> "$GITHUB_OUTPUT"
+
+          if [ "${OLD_SHA}" = "${NEW_SHA}" ]; then
+            echo "already_up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "${FEATURE_BRANCH} is already based on ${NEW_TAG} (${NEW_SHA})."
+          else
+            echo "already_up_to_date=false" >> "$GITHUB_OUTPUT"
+            echo "Rebasing ${FEATURE_BRANCH}: ${OLD_TAG} (${OLD_SHA}) -> ${NEW_TAG} (${NEW_SHA})"
+          fi
+
+      - name: Rebase onto target upstream tag
+        id: rebase
+        if: steps.resolve.outputs.already_up_to_date != 'true'
+        continue-on-error: true
+        env:
+          OLD_SHA: ${{ steps.resolve.outputs.old_sha }}
+          NEW_SHA: ${{ steps.resolve.outputs.new_sha }}
+        run: |
+          git -c merge.conflictStyle=diff3 rebase --onto "${NEW_SHA}" "${OLD_SHA}"
+
+      - name: Write conflict report on rebase failure
+        if: steps.resolve.outputs.already_up_to_date != 'true' && steps.rebase.outcome == 'failure'
+        env:
+          OLD_TAG: ${{ steps.resolve.outputs.old_tag }}
+          NEW_TAG: ${{ steps.resolve.outputs.new_tag }}
+          OLD_SHA: ${{ steps.resolve.outputs.old_sha }}
+          NEW_SHA: ${{ steps.resolve.outputs.new_sha }}
+        run: |
+          set -u
+          STOPPED_SHA="$(git rev-parse REBASE_HEAD 2>/dev/null || true)"
+          CONFLICT_FILES="$(git diff --name-only --diff-filter=U)"
+          CONFLICT_COUNT="$(printf '%s\n' "$CONFLICT_FILES" | grep -c . || true)"
+          git diff > /tmp/conflicts.diff || true
+          git status > /tmp/status.txt || true
+
+          {
+            echo "## ⚠️ Rebase 冲突"
+            echo ""
+            echo "\`${FEATURE_BRANCH}\` 无法自动 rebase 到 \`${NEW_TAG}\`，需要本地手动解决冲突后推送。"
+            echo ""
+            echo "- 目标基线: \`${NEW_TAG}\` (\`$(git rev-parse --short "${NEW_SHA}")\`)"
+            echo "- 当前基线: \`${OLD_TAG}\` (\`$(git rev-parse --short "${OLD_SHA}")\`)"
+            if [ -n "${STOPPED_SHA}" ]; then
+              echo "- 卡住的提交: \`$(git log -1 --oneline "${STOPPED_SHA}" 2>/dev/null || echo "${STOPPED_SHA}")\`"
+            fi
+            echo "- 冲突文件数: **${CONFLICT_COUNT}**"
+            echo ""
+            echo "| 冲突文件 | 冲突块数 |"
+            echo "|---|---|"
+            printf '%s\n' "$CONFLICT_FILES" | while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              n="$(grep -c '^<<<<<<<' "$f" 2>/dev/null || true)"
+              echo "| \`$f\` | ${n} |"
+            done
+            echo ""
+            echo "### 冲突详情（diff3）"
+            echo ""
+            echo "<details>"
+            echo "<summary>点击展开冲突 Diff</summary>"
+            echo ""
+            echo '```diff'
+            head -n 300 /tmp/conflicts.diff || true
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "### 本地解决步骤"
+            echo '```bash'
+            echo "git fetch origin"
+            echo "git fetch upstream --tags --force"
+            echo "git switch ${FEATURE_BRANCH}"
+            echo "git rebase --onto ${NEW_TAG} ${OLD_TAG}"
+            echo "# 逐个解决冲突并验证后："
+            echo "git add <冲突文件>"
+            echo "git rebase --continue"
+            echo "go test ./wgengine/magicsock/... ./cmd/tailscaled/... ./cmd/tailscale/cli/... ./ipn/localapi/..."
+            echo "git push --force-with-lease origin ${FEATURE_BRANCH}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload conflict artifact
+        if: steps.resolve.outputs.already_up_to_date != 'true' && steps.rebase.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebase-conflicts
+          path: |
+            /tmp/conflicts.diff
+            /tmp/status.txt
+          retention-days: 7
+
+      - name: Fail job when rebase has conflicts
+        if: steps.resolve.outputs.already_up_to_date != 'true' && steps.rebase.outcome == 'failure'
+        env:
+          NEW_TAG: ${{ steps.resolve.outputs.new_tag }}
+        run: |
+          echo "::error::${FEATURE_BRANCH} rebase onto ${NEW_TAG} has conflicts; see the job summary."
+          exit 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Build and unit test check (before push)
+        id: check
+        continue-on-error: true
+        run: |
+          set -e
+          CGO_ENABLED=0 go build ./cmd/tailscale ./cmd/tailscaled ./cmd/derper
+          go test ./wgengine/magicsock/... ./cmd/tailscaled/... ./cmd/tailscale/cli/... ./ipn/localapi/...
+
+      - name: Write summary on build/test failure
+        if: steps.check.outcome == 'failure'
+        env:
+          OLD_TAG: ${{ steps.resolve.outputs.old_tag }}
+          NEW_TAG: ${{ steps.resolve.outputs.new_tag }}
+        run: |
+          {
+            echo "## ❌ Rebase 无文本冲突，但编译或单元测试失败"
+            echo ""
+            echo "代码已跳过推送（\`origin/${FEATURE_BRANCH}\` 未受影响）。通常是上游修改了函数签名或接口，需在本地做一次适配修复。"
+            echo ""
+            echo "- 目标基线: \`${NEW_TAG}\`"
+            echo "- 原基线: \`${OLD_TAG}\`"
+            echo ""
+            echo "### 本地排查步骤"
+            echo '```bash'
+            echo "git fetch upstream --tags --force"
+            echo "git switch ${FEATURE_BRANCH}"
+            echo "git rebase --onto ${NEW_TAG} ${OLD_TAG}"
+            echo "go test ./wgengine/magicsock/... ./cmd/tailscaled/... ./cmd/tailscale/cli/... ./ipn/localapi/..."
+            echo "# 修复并提交适配后："
+            echo "git push --force-with-lease origin ${FEATURE_BRANCH}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Build or unit tests failed after rebase; aborted push."
+          exit 1
+
+      - name: Push rebased feature/custom
+        if: steps.resolve.outputs.already_up_to_date != 'true'
+        run: |
+          git push --force-with-lease origin "HEAD:${FEATURE_BRANCH}"
+
+      - name: Write success summary and outputs
+        id: result
+        env:
+          OLD_TAG: ${{ steps.resolve.outputs.old_tag }}
+          NEW_TAG: ${{ steps.resolve.outputs.new_tag }}
+          OLD_SHA: ${{ steps.resolve.outputs.old_sha }}
+          NEW_SHA: ${{ steps.resolve.outputs.new_sha }}
+          UP_TO_DATE: ${{ steps.resolve.outputs.already_up_to_date }}
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+          CUSTOM_COUNT="$(git rev-list --count "${NEW_SHA}..HEAD")"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "ready_for_release=true" >> "$GITHUB_OUTPUT"
+          {
+            if [ "${UP_TO_DATE}" = "true" ]; then
+              echo "## ℹ️ 已位于目标基线 \`${NEW_TAG}\`"
+              echo ""
+              echo "\`${FEATURE_BRANCH}\` 已经基于 \`${NEW_TAG}\` (\`$(git rev-parse --short "${NEW_SHA}")\`)，无需重复 rebase。"
+            else
+              echo "## ✅ Rebase 并推送成功"
+              echo ""
+              echo "\`${FEATURE_BRANCH}\` 已从 \`${OLD_TAG}\` (\`$(git rev-parse --short "${OLD_SHA}")\`) 迁移到 \`${NEW_TAG}\` (\`$(git rev-parse --short "${NEW_SHA}")\`) 并通过构建与单元测试。"
+            fi
+            echo ""
+            echo "- 当前分支 HEAD: \`$(git rev-parse --short "${HEAD_SHA}")\`"
+            echo "- 定制提交数: **${CUSTOM_COUNT}**"
+            echo ""
+            echo '```text'
+            git log --oneline "${NEW_SHA}..HEAD"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Build & Publish Release
+    needs: rebase
+    if: needs.rebase.outputs.ready_for_release == 'true' && inputs.auto_release
+    uses: ./.github/workflows/release-custom.yml
+    with:
+      ref: ${{ needs.rebase.outputs.head_sha }}
+    secrets: inherit
