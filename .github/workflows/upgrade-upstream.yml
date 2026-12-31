@@ -46,6 +46,7 @@ jobs:
       old_sha: ${{ steps.resolve.outputs.old_sha }}
       new_sha: ${{ steps.resolve.outputs.new_sha }}
       rebased_sha: ${{ steps.bundle.outputs.rebased_sha }}
+      bundle_artifact: ${{ steps.bundle.outputs.bundle_artifact }}
     steps:
       - name: Verify WORKFLOW_PAT secret is configured
         env:
@@ -221,7 +222,10 @@ jobs:
           if [ "${UP_TO_DATE}" != "true" ]; then
             git branch -f rebased HEAD
             git bundle create /tmp/rebased.bundle "${NEW_SHA}..rebased"
+            echo "bundle_artifact=rebased-bundle" >> "$GITHUB_OUTPUT"
             echo "Packaged rebased commits (${REBASED_SHA}) into /tmp/rebased.bundle"
+          else
+            echo "bundle_artifact=" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Upload rebased bundle artifact
@@ -239,7 +243,7 @@ jobs:
     with:
       ref: feature/custom
       upstream_tag: ${{ needs.rebase.outputs.new_tag }}
-      bundle_artifact: ${{ needs.rebase.outputs.already_up_to_date == 'true' && '' || 'rebased-bundle' }}
+      bundle_artifact: ${{ needs.rebase.outputs.bundle_artifact }}
 
   push-and-release:
     name: Push Branch & Publish Release
