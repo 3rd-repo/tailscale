@@ -97,7 +97,11 @@ func TestVerifyClientFile(t *testing.T) {
 	}
 
 	// Trusted mesh peers remain exempt from the allowlist.
-	if err := s.verifyClient(ctx, kDenied, &derp.ClientInfo{MeshKey: mk}, ip); err != nil {
+	meshKey, err := key.ParseDERPMesh(mk)
+	if err != nil {
+		t.Fatalf("ParseDERPMesh: %v", err)
+	}
+	if err := s.verifyClient(ctx, kDenied, &derp.ClientInfo{MeshKey: meshKey}, ip); err != nil {
 		t.Fatalf("mesh peer rejected: %v", err)
 	}
 
