@@ -33,7 +33,8 @@ feature/custom   ── 默认分支：上游 release tag + 定制代码 + 文�
 | **默认启用 `--no-logs-no-support`** | `tailscaled` 默认开启 `--no-logs-no-support=true`，无需额外加参即可禁用外部日志与遥测上传 | `cmd/tailscaled/tailscaled.go` |
 | **显式帮助与 `tailscaled debug` 用法** | `tailscaled --help` 显式列出 `install-system-daemon`、`uninstall-system-daemon`、`debug`；无参运行 `tailscaled debug` 打印用法 | `cmd/tailscaled/tailscaled.go`、`cmd/tailscaled/debug.go` |
 | **跨平台系统服务安装与参数透传** | 为 Linux 增加原生的 `systemd` 服务安装/卸载支持，并在 Linux / macOS / Windows 上支持向守护进程透传启动参数 | `cmd/tailscaled/install_linux.go`、`cmd/tailscaled/install_darwin.go`、`cmd/tailscaled/install_windows.go` |
-| **独立构建 `derper`** | Release 流水线同步交叉编译并打包 `linux/amd64` 架构的 `derper` 中继服务端 | `.github/workflows/release-custom.yml` |
+| **独立构建 `derper`** | Release 流水线同步交叉编译并打包 `linux/amd64` 架构的 `derper` 中继服务端 | `.github/workflows/build-and-test.yml` |
+| **`derper` 白名单文件 (`-verify-client-file`)** | 新增 `-verify-client-file` 参数，指定包含允许连接的 nodekey 文件（每行一个，支持 `#` 注释和空行），仅放行列表内的非 mesh 客户端 | `cmd/derper/derper.go`、`derp/derpserver/verifyclientfile.go`、`derp/derpserver/derpserver.go` |
 
 ### 1. Force DERP Relay (`force-derp`) 使用方法
 
@@ -66,11 +67,26 @@ tailscale debug force-derp
   * `uninstall-system-daemon`：停止并卸载系统服务。
   * `debug`：内置网络诊断工具（`--ifconfig`、`--monitor`、`--derp`、`--get-url`）。
 
+### 4. `derper` 客户端白名单文件（`-verify-client-file`）
+
+```bash
+# allowed-nodes.txt 示例（支持空行和 # 注释）：
+# nodekey:0123456789abcdef...
+# nodekey:fedcba9876543210...
+
+derper -verify-client-file=/path/to/allowed-nodes.txt
+```
+
+* 文件每行一个 `nodekey:<64位十六进制>`，自动忽略空行、首尾空白及 `#` 开头的注释行。
+* 任一行格式非法时 `derper` 启动会直接报错并退出（提示具体行号）。
+* 若文件为空（或仅含注释），则拒绝所有非 mesh 客户端连接；受信任的 mesh peer 依然免检。
+* 可与 `-verify-clients` / `-verify-client-url` 同时使用（需通过全部启用的校验）。
+
 ---
 
 ## 三、首次配置：GitHub Secret `WORKFLOW_PAT`（必读）
 
-因为 `.github/workflows/rebase-feature.yml` 和 `.github/workflows/release-custom.yml` 存放在 `feature/custom` 分支中，每次自动 rebase 都会把包含 `.github/workflows/` 的提交重放为新的 commit SHA。
+因为 `.github/workflows/upgrade-upstream.yml` 和 `.github/workflows/release-custom.yml` 存放在 `feature/custom` 分支中，每次自动 rebase 都会把包含 `.github/workflows/` 的提交重放为新的 commit SHA。
 
 GitHub 出于安全限制，**禁止默认的 `GITHUB_TOKEN` 推送任何修改 `.github/workflows/` 的提交**。因此必须配置一个最小权限的 **Fine-grained PAT**，并在仓库 Secrets 中命名为 **`WORKFLOW_PAT`**：
 

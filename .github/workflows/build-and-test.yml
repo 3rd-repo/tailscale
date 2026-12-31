@@ -103,7 +103,7 @@ jobs:
 
       - name: Run unit tests for custom packages
         run: |
-          go test ./wgengine/magicsock/... ./cmd/tailscaled/... ./cmd/tailscale/cli/... ./ipn/localapi/...
+          go test ./wgengine/magicsock/... ./cmd/tailscaled/... ./cmd/tailscale/cli/... ./ipn/localapi/... ./derp/derpserver/...
 
   build:
     name: Build (${{ matrix.os }}/${{ matrix.arch }})

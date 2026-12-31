@@ -82,6 +82,7 @@ var (
 	verifyClients    = flag.Bool("verify-clients", false, "verify clients to this DERP server through a local tailscaled instance.")
 	verifyClientURL  = flag.String("verify-client-url", "", "if non-empty, an admission controller URL for permitting client connections; see tailcfg.DERPAdmitClientRequest")
 	verifyFailOpen   = flag.Bool("verify-client-url-fail-open", true, "whether we fail open if --verify-client-url is unreachable")
+	verifyClientFile = flag.String("verify-client-file", "", "if non-empty, path to a file containing allowed client nodekeys (one per line; blank lines and # comments are ignored)")
 	disallowAppNames = flag.String("disallow-app-names", "", "optional comma-separated list of client-advertised app names to refuse connections from. Trusted mesh peers are exempt.")
 
 	socket = flag.String("socket", "", "optional alternate path to tailscaled socket (only relevant when using --verify-clients)")
@@ -204,6 +205,11 @@ func main() {
 	s.SetTailscaledSocketPath(*socket)
 	s.SetVerifyClientURL(*verifyClientURL)
 	s.SetVerifyClientURLFailOpen(*verifyFailOpen)
+	if *verifyClientFile != "" {
+		if err := s.LoadVerifyClientFile(*verifyClientFile); err != nil {
+			log.Fatalf("derper: loading verify-client-file: %v", err)
+		}
+	}
 	if *disallowAppNames != "" {
 		s.SetDisallowedAppNames(strings.Split(*disallowAppNames, ","))
 	}

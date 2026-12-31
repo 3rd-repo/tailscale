@@ -212,6 +212,10 @@ type Server struct {
 	verifyClientsURL         string
 	verifyClientsURLFailOpen bool
 
+	// allowedClientKeys, if non-nil, restricts non-mesh client connections
+	// to only the nodekeys present in the set.
+	allowedClientKeys set.Set[key.NodePublic]
+
 	// disallowedAppNames, if non-nil, is the set of ClientInfo.AppName
 	// values that are not allowed to connect. Mesh peers are exempt.
 	disallowedAppNames set.Set[string]
@@ -1857,6 +1861,11 @@ func (s *Server) verifyClient(ctx context.Context, clientKey key.NodePublic, inf
 
 	if info != nil && s.disallowedAppNames.Contains(info.AppName) {
 		return fmt.Errorf("disallowed app name %q", info.AppName)
+	}
+
+	// allowlist file-based verification:
+	if s.allowedClientKeys != nil && !s.allowedClientKeys.Contains(clientKey) {
+		return fmt.Errorf("peer %v not authorized (not in allowed nodekey list)", clientKey)
 	}
 
 	// tailscaled-based verification:
